@@ -1,0 +1,39 @@
+name: MP06 transport fit invariant probe
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        mesh: [x1.40962, x4.163842]
+    env:
+      OPENBLAS_NUM_THREADS: "1"
+      OMP_NUM_THREADS: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Released source and dependencies
+        run: |
+          git clone --filter=blob:none --no-checkout https://github.com/MPAS-Dev/MPAS-Model.git upstream
+          git -C upstream checkout --detach f34984b2c89353cf31c235b08d3b4acd96b37bb3
+          python -m pip install numpy netCDF4
+          gfortran --version
+      - name: Official NCAR mesh
+        run: |
+          curl --fail --location --retry 2 --max-time 300 https://www2.mmm.ucar.edu/projects/mpas/atmosphere_meshes/${{ matrix.mesh }}.tar.gz -o mesh.tar.gz
+          tar -xzf mesh.tar.gz
+      - name: Native fit and independent SVD oracle
+        run: |
+          mesh=$(find . -name '${{ matrix.mesh }}.grid.nc' -print -quit)
+          test -n "$mesh"
+          /usr/bin/time -v python research/transport_fit_probe.py upstream "$mesh"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: transport-fit-${{ matrix.mesh }}
+          path: transport-fit-results.json
+          if-no-files-found: warn
