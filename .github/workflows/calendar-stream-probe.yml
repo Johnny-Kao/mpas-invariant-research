@@ -1,0 +1,23 @@
+name: Calendar stream file boundary probe
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch released source
+        run: |
+          git clone --filter=blob:none --no-checkout https://github.com/MPAS-Dev/MPAS-Model.git upstream
+          git -C upstream checkout --detach f34984b2c89353cf31c235b08d3b4acd96b37bb3
+      - name: Compile native bundled time manager and calendar logic
+        run: /usr/bin/time -v python research/calendar_stream_probe.py upstream
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: calendar-results
+          path: calendar-results.json
+          if-no-files-found: warn
