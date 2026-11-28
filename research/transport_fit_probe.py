@@ -70,11 +70,13 @@ with netCDF4.Dataset(mesh) as d:
     neighbors=np.asarray(d["cellsOnCell"][:],dtype=int)-1
     count=np.asarray(d["nEdgesOnCell"][:],dtype=int)
     area=np.asarray(d["areaCell"][:],dtype=float)
-    radius=float(d.getncattr("sphere_radius"))
+    mesh_radius=float(d.getncattr("sphere_radius"))
+    radius=6371229.0  # physical Earth-radius scaling used by init_atmosphere
+    xyz=xyz*(radius/mesh_radius)
 rng=np.random.default_rng(624)
 ids=np.unique(np.r_[rng.choice(len(xyz),min(10000,len(xyz)),replace=False),np.where(count!=6)[0],
     np.argsort(area)[:100],np.argsort(area)[-100:],np.argsort(xyz[:,2])[:100],np.argsort(xyz[:,2])[-100:]])
-stats={"mesh":mesh.name,"mesh_cells":len(xyz),"sample":len(ids),"radius":radius,"source_sha":sha,
+stats={"mesh":mesh.name,"mesh_cells":len(xyz),"sample":len(ids),"radius":radius,"original_mesh_radius":mesh_radius,"source_sha":sha,
        "max_condition_raw":0.,"max_condition_normalized":0.,"max_moment_error":0.,"max_oracle_error":0.,
        "max_atm_shared_difference":0.,"max_normalized_moment_error":0.,"max_geometry_distance_relative_error":0.}
 for i in ids:
