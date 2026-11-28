@@ -1,0 +1,39 @@
+name: Released RBF real mesh probe
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    env:
+      OPENBLAS_NUM_THREADS: "1"
+      OMP_NUM_THREADS: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch released upstream source
+        run: |
+          git clone --filter=blob:none --no-checkout https://github.com/MPAS-Dev/MPAS-Model.git upstream
+          git -C upstream checkout --detach f34984b2c89353cf31c235b08d3b4acd96b37bb3
+          git -C upstream rev-parse HEAD
+      - name: Install numerical dependencies
+        run: |
+          gfortran --version
+          python -m pip install numpy netCDF4
+      - name: Download NCAR official 120 km mesh
+        run: |
+          curl --fail --location --retry 2 --max-time 180 https://www2.mmm.ucar.edu/projects/mpas/atmosphere_meshes/x1.40962.tar.gz -o mesh.tar.gz
+          tar -xzf mesh.tar.gz
+          find . -name x1.40962.grid.nc -print
+      - name: Run original Fortran RBF routines against independent oracle
+        run: |
+          mesh=$(find . -name x1.40962.grid.nc -print -quit)
+          test -n "$mesh"
+          /usr/bin/time -v python research/rbf_mesh_probe.py upstream "$mesh"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: rbf-probe-results
+          path: rbf-results.json
+          if-no-files-found: warn
