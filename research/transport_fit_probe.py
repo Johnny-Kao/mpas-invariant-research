@@ -19,7 +19,7 @@ parts=[extract(g,27,72,"function mpas_sphere_angle"),extract(g,131,154,"function
 l=(src/a).read_text().splitlines(); end=next(i for i in range(677,len(l)) if "end subroutine elgs" in l[i].lower())
 parts.append("\n".join(l[677:end+1]))
 # Retain original routine body, substitute only logging dependency with a fatal guard.
-parts=[ "\n".join("         error stop 'invalid fit dimensions'" if "call mpas_log_write" in line else line for line in p.splitlines()) for p in parts]
+parts=[ "\n".join("         error stop 'invalid fit dimensions'" if line.lstrip().startswith("call mpas_log_write") else line for line in p.splitlines()) for p in parts]
 wrapper="""module fit_probe
 use iso_c_binding
 implicit none
