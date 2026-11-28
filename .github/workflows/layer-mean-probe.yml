@@ -1,0 +1,26 @@
+name: Pressure-layer mean invariant
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      OPENBLAS_NUM_THREADS: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Released source
+        run: |
+          git clone --filter=blob:none --no-checkout https://github.com/MPAS-Dev/MPAS-Model.git upstream
+          git -C upstream checkout --detach f34984b2c89353cf31c235b08d3b4acd96b37bb3
+          python -m pip install numpy
+      - name: Native baseline and corrected weights
+        run: /usr/bin/time -v python research/layer_mean_probe.py upstream
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: layer-results
+          path: layer-results.json
+          if-no-files-found: warn
