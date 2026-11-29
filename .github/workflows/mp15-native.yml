@@ -11,6 +11,11 @@ on:
         type: choice
         options: [single, double]
         default: single
+      design:
+        description: Candidate implementation
+        type: choice
+        options: [independent, integrated]
+        default: independent
 permissions:
   contents: read
 jobs:
@@ -25,6 +30,7 @@ jobs:
       OPENBLAS_NUM_THREADS: "1"
       OMP_NUM_THREADS: "1"
       MP15_PRECISION: ${{ inputs.precision }}
+      MP15_DESIGN: ${{ inputs.design }}
     steps:
       - uses: actions/checkout@v4
       - name: Released source and native dependencies
