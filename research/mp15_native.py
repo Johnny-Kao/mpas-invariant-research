@@ -86,6 +86,15 @@ body=once(body,"      if (nArray < 1) return", """      if (nArray < 1) return
          end do
          return
       end if""")
+if os.environ.get("MP15_DESIGN")=="integrated":
+    old=original_sort[start:end]
+    begin=old.index("         s = l\n")
+    finish=old.index("\n         temp(:) = array(:,s)",begin)
+    inner=old[begin:finish].rstrip("\n")
+    body=once(old,"      real :: rnd","      real :: rnd\n      logical :: all_equal")
+    body=once(body,"      if (nArray < 1) return","      if (nArray < 1) return\n\n      all_equal = all(array(1,:) == array(1,1))")
+    body=once(body,inner,"         ! Equal keys would advance s to r with only self-swaps.\n         if (all_equal) then\n            s = r\n         else\n"+"\n".join("   "+line for line in inner.splitlines())+"\n         end if")
+    assert body.count("call random_number(rnd)")==1
 candidate_sort=original_sort[:start]+body+original_sort[end:]
 (res/"candidate.diff").write_text("".join(__import__("difflib").unified_diff(original_sort.splitlines(True),candidate_sort.splitlines(True),fromfile="a/src/framework/mpas_sort.F",tofile="b/src/framework/mpas_sort.F")))
 # Audit actual decomposition timer and RNG state under a common deterministic seed.
