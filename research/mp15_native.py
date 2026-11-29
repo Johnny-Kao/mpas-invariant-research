@@ -91,7 +91,7 @@ candidate_sort=original_sort[:start]+body+original_sort[end:]
 def instrument(s):
     s=once(s,"      logical :: useScotch","      logical :: useScotch\n      integer(kind=8) :: mp15_t0, mp15_t1, mp15_rate\n      integer :: mp15_nseed\n      integer, allocatable :: mp15_seed(:)")
     s=once(s,"      no_blocks = .false.","      call random_seed(size=mp15_nseed)\n      allocate(mp15_seed(mp15_nseed))\n      mp15_seed = 17321\n      call random_seed(put=mp15_seed)\n      call system_clock(mp15_t0,mp15_rate)\n      no_blocks = .false.")
-    s=once(s,"       call mpas_timer_stop('mpas_block_decomp_cells_for_proc')","       call system_clock(mp15_t1)\n       call random_seed(get=mp15_seed)\n       write(*,*) 'MP15_DECOMP', dminfo % my_proc_id, real(mp15_t1-mp15_t0,kind=8)/real(mp15_rate,kind=8)\n       write(*,*) 'MP15_RNG', dminfo % my_proc_id, mp15_seed\n       deallocate(mp15_seed)\n       call mpas_timer_stop('mpas_block_decomp_cells_for_proc')")
+    s=once(s,"      call mpas_timer_stop('mpas_block_decomp_cells_for_proc')","       call system_clock(mp15_t1)\n       call random_seed(get=mp15_seed)\n       write(*,*) 'MP15_DECOMP', dminfo % my_proc_id, real(mp15_t1-mp15_t0,kind=8)/real(mp15_rate,kind=8)\n       write(*,*) 'MP15_RNG', dminfo % my_proc_id, mp15_seed\n       deallocate(mp15_seed)\n       call mpas_timer_stop('mpas_block_decomp_cells_for_proc')")
     return s
 # Test-core snapshots compare complete local mesh IDs/connectivity including halo data.
 if core=="test":
