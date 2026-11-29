@@ -154,7 +154,7 @@ for variant,code in (("baseline",original_sort),("candidate",candidate_sort)):
     if variant=="baseline":
         for f in (src/"default_inputs").iterdir():
             if f.is_file():shutil.copy2(f,data/f.name)
-cases=[("x1.40962",2,2,False),("x1.40962",4,4,False),("x1.40962",2,4,False),("x4.163842",2,2,False),("x4.163842",4,4,False),("x1.40962",2,2,True)] if core=="test" else [("x1.40962",2,2,True),("x1.40962",4,4,True)] + ([("x4.163842",2,2,True),("x4.163842",4,4,True)] if precision=="double" else [])
+cases=[("x1.40962",2,2,False),("x1.40962",4,4,False),("x4.163842",2,2,False),("x4.163842",4,4,False),("x1.40962",2,2,True),("x1.40962",2,4,False)] if core=="test" else [("x1.40962",2,2,True),("x1.40962",4,4,True)] + ([("x4.163842",2,2,True),("x4.163842",4,4,True)] if precision=="double" else [])
 def set_nml(s,name,value):
     pat=r"(?im)^(\s*"+name+r"\s*=\s*).*$"
     assert re.search(pat,s),name
@@ -174,7 +174,10 @@ def run(mesh,ranks,blocks,full,variant,trial,threads=1):
         (folder/f.name).write_text(s)
     e=env.copy();e["OMP_NUM_THREADS"]=str(threads);e["MP15_INIT_ONLY"]="0" if full else "1"
     start=time.perf_counter()
-    cmd(["/usr/bin/time","-v","-o","resource.txt","mpirun","--oversubscribe","-np",str(ranks),"bash","-c",'exec /usr/bin/time -v -o "rank.${OMPI_COMM_WORLD_RANK}.resource" "$1"',"mp15",str(res/(variant+"-model"))],cwd=folder,env=e,log=folder/"stdout.log")
+    try:
+        cmd(["/usr/bin/time","-v","-o","resource.txt","mpirun","--oversubscribe","-np",str(ranks),"bash","-c",'exec /usr/bin/time -v -o "rank.${OMPI_COMM_WORLD_RANK}.resource" "$1"',"mp15",str(res/(variant+"-model"))],cwd=folder,env=e,log=folder/"stdout.log")
+    except S.CalledProcessError as error:
+        return folder,{"exit_code":error.returncode,"wall_s":time.perf_counter()-start}
     elapsed=time.perf_counter()-start
     stdout=(folder/"stdout.log").read_text()
     times=[float(x) for x in re.findall(r"MP15_DECOMP\s+\d+\s+([0-9.Ee+-]+)",stdout)]
@@ -191,13 +194,19 @@ def run(mesh,ranks,blocks,full,variant,trial,threads=1):
         for log in sorted(folder.glob("log.*")):
             for line in log.read_text(errors="replace").splitlines():
                 if re.search(r"SUCCESS|FAILURE|tests PASSED|tests FAILED",line,re.I):suite.append(line.strip())
-    return folder,{"wall_s":elapsed,"decomp_max_rank_s":max(times),"rss_kib_launcher":rss,"rng":rng,"suite":suite,"rank_metrics":rank_metrics,"cpu_total_s":sum(x["user_s"]+x["system_s"] for x in rank_metrics),"rank_max_rss_kib":max(x["rss_kib"] for x in rank_metrics),"rank_sum_peak_rss_kib":sum(x["rss_kib"] for x in rank_metrics)}
+    return folder,{"exit_code":0,"wall_s":elapsed,"decomp_max_rank_s":max(times),"rss_kib_launcher":rss,"rng":rng,"suite":suite,"rank_metrics":rank_metrics,"cpu_total_s":sum(x["user_s"]+x["system_s"] for x in rank_metrics),"rank_max_rss_kib":max(x["rss_kib"] for x in rank_metrics),"rank_sum_peak_rss_kib":sum(x["rss_kib"] for x in rank_metrics)}
 summary={"core":core,"precision":precision,"source_sha":sha,"cases":[]}
 for mesh,ranks,blocks,full in cases:
     runs={v:[] for v in ("baseline","candidate")}
     for trial,variant in enumerate(("baseline","candidate","candidate","baseline")):
         folder,metrics=run(mesh,ranks,blocks,full,variant,trial)
         runs[variant].append((folder,metrics))
+    statuses={v:[m["exit_code"] for f,m in runs[v]] for v in runs}
+    if any(code!=0 for values in statuses.values() for code in values):
+        row={"mesh":mesh,"ranks":ranks,"blocks":blocks,"full_simulation":full,"status":"RUN_FAILED","exit_codes":statuses}
+        print(json.dumps(row),flush=True);summary["cases"].append(row)
+        (res/"summary.json").write_text(json.dumps(summary,indent=2))
+        continue
     a,b=runs["baseline"][0][0],runs["candidate"][0][0]
     if core=="test":
         files=sorted(f.name for f in a.glob("topology.*.bin"));assert len(files)==ranks
@@ -225,3 +234,4 @@ for mesh,ranks,blocks,full in cases:
     print(json.dumps(row),flush=True);summary["cases"].append(row)
     (res/"summary.json").write_text(json.dumps(summary,indent=2))
 print(json.dumps(summary,indent=2))
+assert not any(row.get("status")=="RUN_FAILED" for row in summary["cases"]), "One or more native cases did not complete; inspect per-case evidence"
