@@ -9,6 +9,7 @@ import pymetis
 root=P.cwd()
 src=root/"upstream"
 core=sys.argv[1]
+precision=os.environ.get("MP15_PRECISION","single")
 sha="f34984b2c89353cf31c235b08d3b4acd96b37bb3"
 assert S.check_output(["git","-C",str(src),"rev-parse","HEAD"],text=True).strip()==sha
 data=root/"mp15-data";data.mkdir(exist_ok=True)
@@ -32,7 +33,7 @@ for package in ("libpnetcdf-dev","libnetcdff-dev","libnetcdf-dev"):
 env=os.environ.copy();env.update(PNETCDF=str(prefix),NETCDF=str(prefix),NETCDFF=str(prefix),OMP_NUM_THREADS="1",OPENBLAS_NUM_THREADS="1",OMPI_MCA_rmaps_base_oversubscribe="1")
 # Actual mesh input. SW analytical case 5 scales unit-sphere coordinates itself.
 for mesh_name in ("x1.40962","x4.163842"):
-    if core=="sw" and mesh_name=="x4.163842":continue
+    if core=="sw" and mesh_name=="x4.163842" and precision!="double":continue
     tar=data/(mesh_name+".tar.gz")
     cmd(["curl","--fail","--location","--retry","2","--max-time","180","https://www2.mmm.ucar.edu/projects/mpas/atmosphere_meshes/"+tar.name,"-o",str(tar)],cwd=root)
     cmd(["tar","-xzf",str(tar),"-C",str(data)],cwd=root)
@@ -148,12 +149,12 @@ if core=="test":
 p.write_text(instrument(original))
 for variant,code in (("baseline",original_sort),("candidate",candidate_sort)):
     sortp.write_text(code)
-    cmd(["make","-j4","gfortran","CORE="+core,"OPENMP=false" if core=="test" else "OPENMP=true"],env=env,log=res/(variant+"-build.log"))
+    cmd(["make","-j4","gfortran","CORE="+core,"OPENMP=false" if core=="test" else "OPENMP=true","PRECISION="+precision],env=env,log=res/(variant+"-build.log"))
     shutil.copy2(src/(core+"_model"),res/(variant+"-model"))
     if variant=="baseline":
         for f in (src/"default_inputs").iterdir():
             if f.is_file():shutil.copy2(f,data/f.name)
-cases=[("x1.40962",2,2,False),("x1.40962",4,4,False),("x1.40962",2,4,False),("x4.163842",2,2,False),("x4.163842",4,4,False),("x1.40962",2,2,True)] if core=="test" else [("x1.40962",2,2,True),("x1.40962",4,4,True)]
+cases=[("x1.40962",2,2,False),("x1.40962",4,4,False),("x1.40962",2,4,False),("x4.163842",2,2,False),("x4.163842",4,4,False),("x1.40962",2,2,True)] if core=="test" else [("x1.40962",2,2,True),("x1.40962",4,4,True)] + ([("x4.163842",2,2,True),("x4.163842",4,4,True)] if precision=="double" else [])
 def set_nml(s,name,value):
     pat=r"(?im)^(\s*"+name+r"\s*=\s*).*$"
     assert re.search(pat,s),name
@@ -173,20 +174,25 @@ def run(mesh,ranks,blocks,full,variant,trial,threads=1):
         (folder/f.name).write_text(s)
     e=env.copy();e["OMP_NUM_THREADS"]=str(threads);e["MP15_INIT_ONLY"]="0" if full else "1"
     start=time.perf_counter()
-    cmd(["/usr/bin/time","-v","-o","resource.txt","mpirun","--oversubscribe","-np",str(ranks),str(res/(variant+"-model"))],cwd=folder,env=e,log=folder/"stdout.log")
+    cmd(["/usr/bin/time","-v","-o","resource.txt","mpirun","--oversubscribe","-np",str(ranks),"bash","-c",'exec /usr/bin/time -v -o "rank.${OMPI_COMM_WORLD_RANK}.resource" "$1"',"mp15",str(res/(variant+"-model"))],cwd=folder,env=e,log=folder/"stdout.log")
     elapsed=time.perf_counter()-start
     stdout=(folder/"stdout.log").read_text()
     times=[float(x) for x in re.findall(r"MP15_DECOMP\s+\d+\s+([0-9.Ee+-]+)",stdout)]
     assert len(times)==ranks,(folder,times)
     rng=sorted(re.findall(r"MP15_RNG\s+([^\n]+)",stdout))
     rss=int(re.search(r"Maximum resident set size \(kbytes\):\s*(\d+)",(folder/"resource.txt").read_text()).group(1))
+    rank_metrics=[]
+    for f in sorted(folder.glob("rank.*.resource")):
+        txt=f.read_text()
+        rank_metrics.append({"user_s":float(re.search(r"User time \(seconds\):\s*([0-9.]+)",txt).group(1)),"system_s":float(re.search(r"System time \(seconds\):\s*([0-9.]+)",txt).group(1)),"rss_kib":int(re.search(r"Maximum resident set size \(kbytes\):\s*(\d+)",txt).group(1))})
+    assert len(rank_metrics)==ranks
     suite=[]
     if core=="test" and full:
         for log in sorted(folder.glob("log.*")):
             for line in log.read_text(errors="replace").splitlines():
                 if re.search(r"SUCCESS|FAILURE|tests PASSED|tests FAILED",line,re.I):suite.append(line.strip())
-    return folder,{"wall_s":elapsed,"decomp_max_rank_s":max(times),"rss_kib_launcher":rss,"rng":rng,"suite":suite}
-summary={"core":core,"source_sha":sha,"cases":[]}
+    return folder,{"wall_s":elapsed,"decomp_max_rank_s":max(times),"rss_kib_launcher":rss,"rng":rng,"suite":suite,"rank_metrics":rank_metrics,"cpu_total_s":sum(x["user_s"]+x["system_s"] for x in rank_metrics),"rank_max_rss_kib":max(x["rss_kib"] for x in rank_metrics),"rank_sum_peak_rss_kib":sum(x["rss_kib"] for x in rank_metrics)}
+summary={"core":core,"precision":precision,"source_sha":sha,"cases":[]}
 for mesh,ranks,blocks,full in cases:
     runs={v:[] for v in ("baseline","candidate")}
     for trial,variant in enumerate(("baseline","candidate","candidate","baseline")):
@@ -214,7 +220,7 @@ for mesh,ranks,blocks,full in cases:
         assert metrics["baseline"][0]["suite"], "official suite status not found"
         print("OFFICIAL_SUITE",json.dumps({v:metrics[v][0]["suite"] for v in metrics}),flush=True)
         assert metrics["baseline"][0]["suite"]==metrics["candidate"][0]["suite"], "official suite status changed"
-    med={v:{k:float(np.median([m[k] for m in metrics[v]])) for k in ("wall_s","decomp_max_rank_s","rss_kib_launcher")} for v in metrics}
+    med={v:{k:float(np.median([m[k] for m in metrics[v]])) for k in ("wall_s","decomp_max_rank_s","rss_kib_launcher","cpu_total_s","rank_max_rss_kib","rank_sum_peak_rss_kib")} for v in metrics}
     row={"mesh":mesh,"ranks":ranks,"blocks":blocks,"full_simulation":full,"checks":checks,"median":med,"decomp_speedup":med["baseline"]["decomp_max_rank_s"]/med["candidate"]["decomp_max_rank_s"],"wall_speedup":med["baseline"]["wall_s"]/med["candidate"]["wall_s"],"rng_equal_after_decomp":metrics["baseline"][0]["rng"]==metrics["candidate"][0]["rng"],"raw":metrics}
     print(json.dumps(row),flush=True);summary["cases"].append(row)
     (res/"summary.json").write_text(json.dumps(summary,indent=2))
