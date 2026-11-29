@@ -1,0 +1,26 @@
+name: MP15 submission delta preflight
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Checkout released baseline
+        run: |
+          git clone --filter=blob:none --no-checkout https://github.com/MPAS-Dev/MPAS-Model.git upstream
+          git -C upstream checkout --detach f34984b2c89353cf31c235b08d3b4acd96b37bb3
+          gfortran --version
+      - name: Reconstruct and compile both deltas
+        run: |
+          python research/mp15_submission_delta.py upstream
+          git -C upstream apply --check ../mp15-fix.patch ../mp15-test.patch
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mp15-clean-deltas
+          path: |
+            mp15-fix.patch
+            mp15-test.patch
