@@ -1,0 +1,190 @@
+"""MP-15 released-source native framework and shallow-water A/B.
+Run only in GC. Research instrumentation is identical in both variants.
+"""
+import os, pathlib as P, subprocess as S, sys, time, re, json, shutil, hashlib
+import numpy as np
+import netCDF4 as nc
+import pymetis
+root=P.cwd()
+src=root/"upstream"
+core=sys.argv[1]
+sha="f34984b2c89353cf31c235b08d3b4acd96b37bb3"
+assert S.check_output(["git","-C",str(src),"rev-parse","HEAD"],text=True).strip()==sha
+data=root/"mp15-data";data.mkdir(exist_ok=True)
+res=root/"mp15-results";res.mkdir(exist_ok=True)
+def cmd(args,cwd=src,env=None,log=None):
+    if log:
+        with open(log,"w") as f:
+            S.run(args,cwd=cwd,env=env,stdout=f,stderr=S.STDOUT,check=True)
+    else:S.run(args,cwd=cwd,env=env,check=True)
+# Build environment from distro packages. Make expects a conventional prefix.
+prefix=root/"deps"; (prefix/"lib").mkdir(parents=True,exist_ok=True);(prefix/"include").mkdir(exist_ok=True)
+for package in ("libpnetcdf-dev","libnetcdff-dev","libnetcdf-dev"):
+    for filename in S.check_output(["dpkg","-L",package],text=True).splitlines():
+        f=P(filename)
+        if f.is_file() and (f.name.endswith((".h",".mod",".inc")) or ".so" in f.name or f.name.endswith(".a")):
+            dest=prefix/("lib" if ".so" in f.name or f.name.endswith(".a") else "include")/f.name
+            if not dest.exists():dest.symlink_to(f)
+env=os.environ.copy();env.update(PNETCDF=str(prefix),NETCDF=str(prefix),NETCDFF=str(prefix),OMP_NUM_THREADS="1",OPENBLAS_NUM_THREADS="1",OMPI_MCA_rmaps_base_oversubscribe="1")
+# Actual mesh input. SW analytical case 5 scales unit-sphere coordinates itself.
+for mesh_name in ("x1.40962","x4.163842"):
+    if core=="sw" and mesh_name=="x4.163842":continue
+    tar=data/(mesh_name+".tar.gz")
+    cmd(["curl","--fail","--location","--retry","2","--max-time","180","https://www2.mmm.ucar.edu/projects/mpas/atmosphere_meshes/"+tar.name,"-o",str(tar)],cwd=root)
+    cmd(["tar","-xzf",str(tar),"-C",str(data)],cwd=root)
+    orig=next(data.rglob(mesh_name+".grid.nc"))
+    target=data/(mesh_name+"-input.nc")
+    with nc.Dataset(orig) as a,nc.Dataset(target,"w",format="NETCDF3_64BIT_OFFSET") as b:
+        b.setncatts({k:a.getncattr(k) for k in a.ncattrs()})
+        for name,d in a.dimensions.items():b.createDimension(name,None if d.isunlimited() else len(d))
+        for name,v in a.variables.items():
+            if v.dtype.kind not in "ifSc":continue
+            z=b.createVariable(name,v.dtype,v.dimensions)
+            z[:]=v[:]
+            z.setncatts({k:v.getncattr(k) for k in v.ncattrs() if k!="_FillValue"})
+        conn=np.asarray(a["cellsOnCell"][:],dtype=int)-1
+        counts=np.asarray(a["nEdgesOnCell"][:],dtype=int)
+        adj=[list(map(int,conn[i,:counts[i]])) for i in range(len(conn))]
+        if core=="sw":
+            for name,n in (("nVertLevels",1),("nTracers",1),("Time",None)):
+                if name not in b.dimensions:b.createDimension(name,n)
+            fields={"u":("Time","nEdges","nVertLevels"),"h":("Time","nCells","nVertLevels"),"tracers":("Time","nCells","nVertLevels","nTracers"),"fEdge":("nEdges",),"fVertex":("nVertices",),"fCell":("nCells",),"h_s":("nCells",),"boundaryEdge":("nEdges","nVertLevels"),"boundaryVertex":("nVertices","nVertLevels"),"boundaryCell":("nCells","nVertLevels"),"u_src":("nEdges","nVertLevels")}
+            for name,dims in fields.items():
+                if name not in b.variables:
+                    v=b.createVariable(name,"i4" if name.startswith("boundary") else "f8",dims)
+                    v[tuple(slice(0,1) if d=="Time" else slice(None) for d in dims)]=0
+    for blocks in (2,4,8):
+        g=pymetis.part_graph(blocks,adjacency=adj)
+        np.savetxt(data/(mesh_name+".part."+str(blocks)),np.asarray(g.vertex_part if hasattr(g,"vertex_part") else g[1]),fmt="%d")
+# Minimal production candidate: only bypass grouping allocation/population/sort for a single block.
+p=src/"src/framework/mpas_block_decomp.F"
+original=p.read_text()
+def once(s,old,new):
+    assert s.count(old)==1,(old,s.count(old))
+    return s.replace(old,new,1)
+candidate=once(original,"           allocate(sorted_local_cell_list(2, local_nvertices(dminfo % my_proc_id + 1)))","           if (blocks_per_proc > 1) allocate(sorted_local_cell_list(2, local_nvertices(dminfo % my_proc_id + 1)))")
+candidate=once(candidate,"              sorted_local_cell_list(1, i) = local_block_list(i)\n              sorted_local_cell_list(2, i) = local_cell_list(i)","              if (blocks_per_proc > 1) then\n                 sorted_local_cell_list(1, i) = local_block_list(i)\n                 sorted_local_cell_list(2, i) = local_cell_list(i)\n              end if")
+candidate=once(candidate,"           call mpas_quicksort(local_nvertices(dminfo % my_proc_id + 1), sorted_local_cell_list)\n   \n           do i = 1, local_nvertices(dminfo % my_proc_id+1)\n              local_cell_list(i) = sorted_local_cell_list(2, i)\n           end do","           if (blocks_per_proc > 1) then\n              call mpas_quicksort(local_nvertices(dminfo % my_proc_id + 1), sorted_local_cell_list)\n              do i = 1, local_nvertices(dminfo % my_proc_id+1)\n                 local_cell_list(i) = sorted_local_cell_list(2, i)\n              end do\n           end if")
+candidate=once(candidate,"           deallocate(sorted_local_cell_list)","           if (allocated(sorted_local_cell_list)) deallocate(sorted_local_cell_list)")
+(res/"candidate.diff").write_text("".join(__import__("difflib").unified_diff(original.splitlines(True),candidate.splitlines(True),fromfile="a/src/framework/mpas_block_decomp.F",tofile="b/src/framework/mpas_block_decomp.F")))
+# Audit actual decomposition timer and RNG state under a common deterministic seed.
+def instrument(s):
+    s=once(s,"      logical :: useScotch","      logical :: useScotch\n      integer(kind=8) :: mp15_t0, mp15_t1, mp15_rate\n      integer :: mp15_nseed\n      integer, allocatable :: mp15_seed(:)")
+    s=once(s,"      no_blocks = .false.","      call random_seed(size=mp15_nseed)\n      allocate(mp15_seed(mp15_nseed))\n      mp15_seed = 17321\n      call random_seed(put=mp15_seed)\n      call system_clock(mp15_t0,mp15_rate)\n      no_blocks = .false.")
+    s=once(s,"       call mpas_timer_stop('mpas_block_decomp_cells_for_proc')","       call system_clock(mp15_t1)\n       call random_seed(get=mp15_seed)\n       write(*,*) 'MP15_DECOMP', dminfo % my_proc_id, real(mp15_t1-mp15_t0,kind=8)/real(mp15_rate,kind=8)\n       write(*,*) 'MP15_RNG', dminfo % my_proc_id, mp15_seed\n       deallocate(mp15_seed)\n       call mpas_timer_stop('mpas_block_decomp_cells_for_proc')")
+    return s
+# Test-core snapshots compare complete local mesh IDs/connectivity including halo data.
+if core=="test":
+    q=src/"src/core_test/mpas_test_core.F";t=q.read_text()
+    t=once(t,"      type (block_type), pointer :: block\n","      type (block_type), pointer :: block\n      integer :: mp15_unit, mp15_i\n      integer, pointer :: mp15_n\n      integer, pointer :: mp15_ids(:), mp15_conn(:,:)\n      character(len=64) :: mp15_file, mp15_mode\n")
+    marker="      maxThreads = mpas_threading_get_max_threads()"
+    snap="""      write(mp15_file,'(a,i0,a)') 'topology.',domain % dminfo % my_proc_id,'.bin'
+      open(newunit=mp15_unit,file=trim(mp15_file),access='stream',form='unformatted',status='replace')
+      block => domain % blocklist
+      do while(associated(block))
+         write(mp15_unit) block % blockID, block % localBlockID
+         do mp15_i=1,3
+            select case(mp15_i)
+            case(1)
+               call mpas_pool_get_array(block % allFields,'indexToCellID',mp15_ids)
+            case(2)
+               call mpas_pool_get_array(block % allFields,'indexToEdgeID',mp15_ids)
+            case(3)
+               call mpas_pool_get_array(block % allFields,'indexToVertexID',mp15_ids)
+            end select
+            write(mp15_unit) size(mp15_ids),mp15_ids
+         end do
+         do mp15_i=1,8
+            select case(mp15_i)
+            case(1)
+               call mpas_pool_get_array(block % allFields,'cellsOnCell',mp15_conn)
+            case(2)
+               call mpas_pool_get_array(block % allFields,'edgesOnCell',mp15_conn)
+            case(3)
+               call mpas_pool_get_array(block % allFields,'verticesOnCell',mp15_conn)
+            case(4)
+               call mpas_pool_get_array(block % allFields,'cellsOnEdge',mp15_conn)
+            case(5)
+               call mpas_pool_get_array(block % allFields,'verticesOnEdge',mp15_conn)
+            case(6)
+               call mpas_pool_get_array(block % allFields,'edgesOnEdge',mp15_conn)
+            case(7)
+               call mpas_pool_get_array(block % allFields,'cellsOnVertex',mp15_conn)
+            case(8)
+               call mpas_pool_get_array(block % allFields,'edgesOnVertex',mp15_conn)
+            end select
+            write(mp15_unit) shape(mp15_conn),mp15_conn
+         end do
+         block => block % next
+      end do
+      close(mp15_unit)
+      call get_environment_variable('MP15_INIT_ONLY',mp15_mode)
+      if(trim(mp15_mode)=='1') then
+         iErr=0
+         return
+      end if
+"""
+    t=once(t,marker,snap+marker);q.write_text(t)
+for variant,code in (("baseline",original),("candidate",candidate)):
+    p.write_text(instrument(code))
+    cmd(["make","-j4","gfortran","CORE="+core,"OPENMP=true"],env=env,log=res/(variant+"-build.log"))
+    shutil.copy2(src/(core+"_model"),res/(variant+"-model"))
+    if variant=="baseline":
+        for f in (src/"default_inputs").iterdir():
+            if f.is_file():shutil.copy2(f,data/f.name)
+cases=[("x1.40962",2,2,False),("x1.40962",4,4,False),("x1.40962",2,4,False),("x4.163842",2,2,False),("x4.163842",4,4,False)] if core=="test" else [("x1.40962",2,2,True),("x1.40962",4,4,True)]
+def set_nml(s,name,value):
+    pat=r"(?im)^(\s*"+name+r"\s*=\s*).*$"
+    assert re.search(pat,s),name
+    return re.sub(pat,lambda m:m.group(1)+str(value),s)
+def run(mesh,ranks,blocks,full,variant,trial,threads=1):
+    folder=res/f"{mesh}-{ranks}r-{blocks}b-{threads}t-{variant}-{trial}";folder.mkdir()
+    (folder/"grid.nc").symlink_to(data/(mesh+"-input.nc"))
+    (folder/("graph.info.part."+str(blocks))).symlink_to(data/(mesh+".part."+str(blocks)))
+    nml=(data/("namelist."+core)).read_text()
+    nml=set_nml(nml,"config_number_of_blocks",0 if ranks==blocks else blocks)
+    if core=="sw":
+        for name,val in (("config_dt","60.0"),("config_run_duration","'00_00:10:00'"),("config_stats_interval","1")):nml=set_nml(nml,name,val)
+    (folder/("namelist."+core)).write_text(nml)
+    for f in data.glob("stream*"+core+"*"):
+        s=f.read_text()
+        if core=="sw":s=s.replace('output_interval="6:00:00"','output_interval="00:10:00"')
+        (folder/f.name).write_text(s)
+    e=env.copy();e["OMP_NUM_THREADS"]=str(threads);e["MP15_INIT_ONLY"]="0" if full else "1"
+    start=time.perf_counter()
+    cmd(["/usr/bin/time","-v","-o","resource.txt","mpirun","--oversubscribe","-np",str(ranks),str(res/(variant+"-model"))],cwd=folder,env=e,log=folder/"stdout.log")
+    elapsed=time.perf_counter()-start
+    stdout=(folder/"stdout.log").read_text()
+    times=[float(x) for x in re.findall(r"MP15_DECOMP\s+\d+\s+([0-9.Ee+-]+)",stdout)]
+    assert len(times)==ranks,(folder,times)
+    rng=sorted(re.findall(r"MP15_RNG\s+([^\n]+)",stdout))
+    rss=int(re.search(r"Maximum resident set size \(kbytes\):\s*(\d+)",(folder/"resource.txt").read_text()).group(1))
+    return folder,{"wall_s":elapsed,"decomp_max_rank_s":max(times),"rss_kib_launcher":rss,"rng":rng}
+summary={"core":core,"source_sha":sha,"cases":[]}
+for mesh,ranks,blocks,full in cases:
+    runs={v:[] for v in ("baseline","candidate")}
+    for trial,variant in enumerate(("baseline","candidate","candidate","baseline")):
+        folder,metrics=run(mesh,ranks,blocks,full,variant,trial)
+        runs[variant].append((folder,metrics))
+    a,b=runs["baseline"][0][0],runs["candidate"][0][0]
+    if core=="test":
+        files=sorted(f.name for f in a.glob("topology.*.bin"));assert len(files)==ranks
+        equality=all((a/f).read_bytes()==(b/f).read_bytes() for f in files)
+        assert equality,("topology mismatch",mesh,ranks,blocks)
+        checks={"topology_bitwise_equal":equality}
+    else:
+        assert (a/"output.nc").exists() and (b/"output.nc").exists()
+        with nc.Dataset(a/"output.nc") as x,nc.Dataset(b/"output.nc") as y:
+            checks={}
+            assert len(x.dimensions["Time"])>=2,"missing final output record"
+            for name in ("u","h","tracers","divergence","vorticity","indexToCellID","cellsOnCell"):
+                xx=np.asarray(x[name][:]);yy=np.asarray(y[name][:])
+                assert np.all(np.isfinite(xx)) and np.all(np.isfinite(yy)),name
+                checks[name]={"bitwise_equal":xx.tobytes()==yy.tobytes(),"max_abs_error":float(np.max(np.abs(xx-yy)))}
+            assert all(v["bitwise_equal"] for v in checks.values()),checks
+    metrics={v:[m for f,m in runs[v]] for v in runs}
+    med={v:{k:float(np.median([m[k] for m in metrics[v]])) for k in ("wall_s","decomp_max_rank_s","rss_kib_launcher")} for v in metrics}
+    row={"mesh":mesh,"ranks":ranks,"blocks":blocks,"full_simulation":full,"checks":checks,"median":med,"decomp_speedup":med["baseline"]["decomp_max_rank_s"]/med["candidate"]["decomp_max_rank_s"],"wall_speedup":med["baseline"]["wall_s"]/med["candidate"]["wall_s"],"rng_equal_after_decomp":metrics["baseline"][0]["rng"]==metrics["candidate"][0]["rng"],"raw":metrics}
+    print(json.dumps(row),flush=True);summary["cases"].append(row)
+    (res/"summary.json").write_text(json.dumps(summary,indent=2))
+print(json.dumps(summary,indent=2))
