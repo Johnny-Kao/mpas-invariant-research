@@ -6,6 +6,11 @@ on:
         description: JSON array of cores to run
         type: string
         default: '["test", "sw"]'
+      precision:
+        description: Fortran real precision
+        type: choice
+        options: [single, double]
+        default: single
 permissions:
   contents: read
 jobs:
@@ -19,6 +24,7 @@ jobs:
     env:
       OPENBLAS_NUM_THREADS: "1"
       OMP_NUM_THREADS: "1"
+      MP15_PRECISION: ${{ inputs.precision }}
     steps:
       - uses: actions/checkout@v4
       - name: Released source and native dependencies
@@ -44,5 +50,6 @@ jobs:
             mp15-results/*-build.log
             mp15-results/*/stdout.log
             mp15-results/*/resource.txt
+            mp15-results/*/rank.*.resource
             mp15-results/*/log.*
           if-no-files-found: warn
