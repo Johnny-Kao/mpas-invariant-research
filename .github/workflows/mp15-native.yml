@@ -1,6 +1,11 @@
 name: MP15 native MPI initialization and simulation A/B
 on:
   workflow_dispatch:
+    inputs:
+      cores:
+        description: JSON array of cores to run
+        type: string
+        default: '["test", "sw"]'
 permissions:
   contents: read
 jobs:
@@ -10,7 +15,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        core: [test, sw]
+        core: ${{ fromJSON(inputs.cores) }}
     env:
       OPENBLAS_NUM_THREADS: "1"
       OMP_NUM_THREADS: "1"
