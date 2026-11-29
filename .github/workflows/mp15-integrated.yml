@@ -1,0 +1,35 @@
+name: MP15 integrated partition A/B/C
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  exact:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        precision: [single, double]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch release
+        run: |
+          git clone --filter=blob:none --no-checkout https://github.com/MPAS-Dev/MPAS-Model.git upstream
+          git -C upstream checkout --detach f34984b2c89353cf31c235b08d3b4acd96b37bb3
+          python -m pip install numpy
+          gfortran --version
+          lscpu
+      - name: Native exactness and performance
+        run: |
+          flags=()
+          if [[ "${{ matrix.precision }}" == double ]]; then flags+=(-fdefault-real-8 -fdefault-double-8); fi
+          /usr/bin/time -v python research/mp15_integrated_probe.py upstream "${flags[@]}"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: mp15-integrated-${{ matrix.precision }}
+          path: |
+            mp15-integrated-results.json
+            mp15-integrated.diff
+          if-no-files-found: warn
