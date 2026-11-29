@@ -16,7 +16,10 @@ res=root/"mp15-results";res.mkdir(exist_ok=True)
 def cmd(args,cwd=src,env=None,log=None):
     if log:
         with open(log,"w") as f:
-            S.run(args,cwd=cwd,env=env,stdout=f,stderr=S.STDOUT,check=True)
+            result=S.run(args,cwd=cwd,env=env,stdout=f,stderr=S.STDOUT)
+        if result.returncode:
+            print(P(log).read_text(errors="replace")[-16000:],flush=True)
+            result.check_returncode()
     else:S.run(args,cwd=cwd,env=env,check=True)
 # Build environment from distro packages. Make expects a conventional prefix.
 prefix=root/"deps"; (prefix/"lib").mkdir(parents=True,exist_ok=True);(prefix/"include").mkdir(exist_ok=True)
@@ -57,17 +60,33 @@ for mesh_name in ("x1.40962","x4.163842"):
     for blocks in (2,4,8):
         g=pymetis.part_graph(blocks,adjacency=adj)
         np.savetxt(data/(mesh_name+".part."+str(blocks)),np.asarray(g.vertex_part if hasattr(g,"vertex_part") else g[1]),fmt="%d")
-# Minimal production candidate: only bypass grouping allocation/population/sort for a single block.
+# Preserve the original permutation AND random-number stream for constant keys.
 p=src/"src/framework/mpas_block_decomp.F"
 original=p.read_text()
+sortp=src/"src/framework/mpas_sort.F"
+original_sort=sortp.read_text()
 def once(s,old,new):
     assert s.count(old)==1,(old,s.count(old))
     return s.replace(old,new,1)
-candidate=once(original,"           allocate(sorted_local_cell_list(2, local_nvertices(dminfo % my_proc_id + 1)))","           if (blocks_per_proc > 1) allocate(sorted_local_cell_list(2, local_nvertices(dminfo % my_proc_id + 1)))")
-candidate=once(candidate,"              sorted_local_cell_list(1, i) = local_block_list(i)\n              sorted_local_cell_list(2, i) = local_cell_list(i)","              if (blocks_per_proc > 1) then\n                 sorted_local_cell_list(1, i) = local_block_list(i)\n                 sorted_local_cell_list(2, i) = local_cell_list(i)\n              end if")
-candidate=once(candidate,"           call mpas_quicksort(local_nvertices(dminfo % my_proc_id + 1), sorted_local_cell_list)\n   \n           do i = 1, local_nvertices(dminfo % my_proc_id+1)\n              local_cell_list(i) = sorted_local_cell_list(2, i)\n           end do","           if (blocks_per_proc > 1) then\n              call mpas_quicksort(local_nvertices(dminfo % my_proc_id + 1), sorted_local_cell_list)\n              do i = 1, local_nvertices(dminfo % my_proc_id+1)\n                 local_cell_list(i) = sorted_local_cell_list(2, i)\n              end do\n           end if")
-candidate=once(candidate,"           deallocate(sorted_local_cell_list)","           if (allocated(sorted_local_cell_list)) deallocate(sorted_local_cell_list)")
-(res/"candidate.diff").write_text("".join(__import__("difflib").unified_diff(original.splitlines(True),candidate.splitlines(True),fromfile="a/src/framework/mpas_block_decomp.F",tofile="b/src/framework/mpas_block_decomp.F")))
+start=original_sort.index("   subroutine mpas_quicksort_2dint(")
+end=original_sort.index("   end subroutine mpas_quicksort_2dint",start)
+body=original_sort[start:end]
+body=once(body,"      if (nArray < 1) return", """      if (nArray < 1) return
+
+      ! With equal keys every partition advances s to r, so all interior
+      ! swaps are self-swaps. Retain the original pivot swaps and RNG draws.
+      if (all(array(1,:) == array(1,1))) then
+         do r = nArray, min(2,nArray), -1
+            call random_number(rnd)
+            pivot = 1 + int(rnd * real(r-1))
+            temp(:) = array(:,pivot)
+            array(:,pivot) = array(:,r)
+            array(:,r) = temp(:)
+         end do
+         return
+      end if""")
+candidate_sort=original_sort[:start]+body+original_sort[end:]
+(res/"candidate.diff").write_text("".join(__import__("difflib").unified_diff(original_sort.splitlines(True),candidate_sort.splitlines(True),fromfile="a/src/framework/mpas_sort.F",tofile="b/src/framework/mpas_sort.F")))
 # Audit actual decomposition timer and RNG state under a common deterministic seed.
 def instrument(s):
     s=once(s,"      logical :: useScotch","      logical :: useScotch\n      integer(kind=8) :: mp15_t0, mp15_t1, mp15_rate\n      integer :: mp15_nseed\n      integer, allocatable :: mp15_seed(:)")
@@ -126,8 +145,9 @@ if core=="test":
       end if
 """
     t=once(t,marker,snap+marker);q.write_text(t)
-for variant,code in (("baseline",original),("candidate",candidate)):
-    p.write_text(instrument(code))
+p.write_text(instrument(original))
+for variant,code in (("baseline",original_sort),("candidate",candidate_sort)):
+    sortp.write_text(code)
     cmd(["make","-j4","gfortran","CORE="+core,"OPENMP=true"],env=env,log=res/(variant+"-build.log"))
     shutil.copy2(src/(core+"_model"),res/(variant+"-model"))
     if variant=="baseline":
@@ -184,6 +204,7 @@ for mesh,ranks,blocks,full in cases:
                 checks[name]={"bitwise_equal":xx.tobytes()==yy.tobytes(),"max_abs_error":float(np.max(np.abs(xx-yy)))}
             assert all(v["bitwise_equal"] for v in checks.values()),checks
     metrics={v:[m for f,m in runs[v]] for v in runs}
+    assert metrics["baseline"][0]["rng"]==metrics["candidate"][0]["rng"], "RNG state changed"
     med={v:{k:float(np.median([m[k] for m in metrics[v]])) for k in ("wall_s","decomp_max_rank_s","rss_kib_launcher")} for v in metrics}
     row={"mesh":mesh,"ranks":ranks,"blocks":blocks,"full_simulation":full,"checks":checks,"median":med,"decomp_speedup":med["baseline"]["decomp_max_rank_s"]/med["candidate"]["decomp_max_rank_s"],"wall_speedup":med["baseline"]["wall_s"]/med["candidate"]["wall_s"],"rng_equal_after_decomp":metrics["baseline"][0]["rng"]==metrics["candidate"][0]["rng"],"raw":metrics}
     print(json.dumps(row),flush=True);summary["cases"].append(row)
