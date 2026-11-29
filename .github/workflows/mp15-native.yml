@@ -1,0 +1,43 @@
+name: MP15 native MPI initialization and simulation A/B
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  native:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        core: [test, sw]
+    env:
+      OPENBLAS_NUM_THREADS: "1"
+      OMP_NUM_THREADS: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - name: Released source and native dependencies
+        run: |
+          git clone --filter=blob:none --no-checkout https://github.com/MPAS-Dev/MPAS-Model.git upstream
+          git -C upstream checkout --detach f34984b2c89353cf31c235b08d3b4acd96b37bb3
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq gfortran libopenmpi-dev openmpi-bin libpnetcdf-dev libnetcdff-dev libnetcdf-dev netcdf-bin liblapack-dev
+          python -m pip install numpy netCDF4 pymetis
+          gfortran --version
+          mpirun --version
+          lscpu
+          free -m
+      - name: Native baseline and candidate builds and ABBA runs
+        run: python research/mp15_native.py "${{ matrix.core }}"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: mp15-native-${{ matrix.core }}
+          path: |
+            mp15-results/summary.json
+            mp15-results/candidate.diff
+            mp15-results/*-build.log
+            mp15-results/*/stdout.log
+            mp15-results/*/resource.txt
+            mp15-results/*/log.*
+          if-no-files-found: warn
