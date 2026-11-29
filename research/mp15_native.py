@@ -148,7 +148,7 @@ if core=="test":
 p.write_text(instrument(original))
 for variant,code in (("baseline",original_sort),("candidate",candidate_sort)):
     sortp.write_text(code)
-    cmd(["make","-j4","gfortran","CORE="+core,"OPENMP=true"],env=env,log=res/(variant+"-build.log"))
+    cmd(["make","-j4","gfortran","CORE="+core,"OPENMP=false" if core=="test" else "OPENMP=true"],env=env,log=res/(variant+"-build.log"))
     shutil.copy2(src/(core+"_model"),res/(variant+"-model"))
     if variant=="baseline":
         for f in (src/"default_inputs").iterdir():
@@ -180,7 +180,12 @@ def run(mesh,ranks,blocks,full,variant,trial,threads=1):
     assert len(times)==ranks,(folder,times)
     rng=sorted(re.findall(r"MP15_RNG\s+([^\n]+)",stdout))
     rss=int(re.search(r"Maximum resident set size \(kbytes\):\s*(\d+)",(folder/"resource.txt").read_text()).group(1))
-    return folder,{"wall_s":elapsed,"decomp_max_rank_s":max(times),"rss_kib_launcher":rss,"rng":rng}
+    suite=[]
+    if core=="test" and full:
+        for log in sorted(folder.glob("log.*")):
+            for line in log.read_text(errors="replace").splitlines():
+                if re.search(r"SUCCESS|FAILURE|tests PASSED|tests FAILED",line,re.I):suite.append(line.strip())
+    return folder,{"wall_s":elapsed,"decomp_max_rank_s":max(times),"rss_kib_launcher":rss,"rng":rng,"suite":suite}
 summary={"core":core,"source_sha":sha,"cases":[]}
 for mesh,ranks,blocks,full in cases:
     runs={v:[] for v in ("baseline","candidate")}
@@ -205,6 +210,10 @@ for mesh,ranks,blocks,full in cases:
             assert all(v["bitwise_equal"] for v in checks.values()),checks
     metrics={v:[m for f,m in runs[v]] for v in runs}
     assert metrics["baseline"][0]["rng"]==metrics["candidate"][0]["rng"], "RNG state changed"
+    if core=="test" and full:
+        assert metrics["baseline"][0]["suite"], "official suite status not found"
+        print("OFFICIAL_SUITE",json.dumps({v:metrics[v][0]["suite"] for v in metrics}),flush=True)
+        assert metrics["baseline"][0]["suite"]==metrics["candidate"][0]["suite"], "official suite status changed"
     med={v:{k:float(np.median([m[k] for m in metrics[v]])) for k in ("wall_s","decomp_max_rank_s","rss_kib_launcher")} for v in metrics}
     row={"mesh":mesh,"ranks":ranks,"blocks":blocks,"full_simulation":full,"checks":checks,"median":med,"decomp_speedup":med["baseline"]["decomp_max_rank_s"]/med["candidate"]["decomp_max_rank_s"],"wall_speedup":med["baseline"]["wall_s"]/med["candidate"]["wall_s"],"rng_equal_after_decomp":metrics["baseline"][0]["rng"]==metrics["candidate"][0]["rng"],"raw":metrics}
     print(json.dumps(row),flush=True);summary["cases"].append(row)
