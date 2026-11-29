@@ -1,7 +1,8 @@
 """MP-15 released-source native framework and shallow-water A/B.
 Run only in GC. Research instrumentation is identical in both variants.
 """
-import os, pathlib as P, subprocess as S, sys, time, re, json, shutil, hashlib
+import os, subprocess as S, sys, time, re, json, shutil, hashlib
+from pathlib import Path as P
 import numpy as np
 import netCDF4 as nc
 import pymetis
@@ -132,13 +133,13 @@ for variant,code in (("baseline",original),("candidate",candidate)):
     if variant=="baseline":
         for f in (src/"default_inputs").iterdir():
             if f.is_file():shutil.copy2(f,data/f.name)
-cases=[("x1.40962",2,2,False),("x1.40962",4,4,False),("x1.40962",2,4,False),("x4.163842",2,2,False),("x4.163842",4,4,False)] if core=="test" else [("x1.40962",2,2,True),("x1.40962",4,4,True)]
+cases=[("x1.40962",2,2,False),("x1.40962",4,4,False),("x1.40962",2,4,False),("x4.163842",2,2,False),("x4.163842",4,4,False),("x1.40962",2,2,True)] if core=="test" else [("x1.40962",2,2,True),("x1.40962",4,4,True)]
 def set_nml(s,name,value):
     pat=r"(?im)^(\s*"+name+r"\s*=\s*).*$"
     assert re.search(pat,s),name
     return re.sub(pat,lambda m:m.group(1)+str(value),s)
 def run(mesh,ranks,blocks,full,variant,trial,threads=1):
-    folder=res/f"{mesh}-{ranks}r-{blocks}b-{threads}t-{variant}-{trial}";folder.mkdir()
+    folder=res/f"{mesh}-{ranks}r-{blocks}b-{threads}t-{int(full)}full-{variant}-{trial}";folder.mkdir()
     (folder/"grid.nc").symlink_to(data/(mesh+"-input.nc"))
     (folder/("graph.info.part."+str(blocks))).symlink_to(data/(mesh+".part."+str(blocks)))
     nml=(data/("namelist."+core)).read_text()
