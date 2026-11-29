@@ -1,0 +1,26 @@
+name: MP15 exact permutation and RNG regression
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  exact:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch release
+        run: |
+          git clone --filter=blob:none --no-checkout https://github.com/MPAS-Dev/MPAS-Model.git upstream
+          git -C upstream checkout --detach f34984b2c89353cf31c235b08d3b4acd96b37bb3
+          python -m pip install numpy
+          gfortran --version
+          lscpu
+      - name: Original and candidate native sort exactness
+        run: /usr/bin/time -v python research/mp15_sort_exact.py upstream
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: mp15-sort-exact
+          path: mp15-sort-exact.json
+          if-no-files-found: warn
